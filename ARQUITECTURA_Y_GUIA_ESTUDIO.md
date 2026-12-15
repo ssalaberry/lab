@@ -252,53 +252,54 @@ postgres-89b67b859-nq46d      1/1     Running   0          94m   10.244.0.6    d
 ### 6.3 Responses HTTP reales capturadas
 
 * **Caso A — Alta válida (`201 Created`, validación exitosa vía Envoy + persistencia en PostgreSQL):**
-  ```http
-  HTTP/1.1 201 
-  Content-Type: application/json
-  Transfer-Encoding: chunked
-  Date: Tue, 15 Dec 2026 20:54:28 GMT
 
-  {"id":10,"nombre":"Lucia Gomez","email":"lucia.gomez.1797368068@example.com","telefono":"099222333","direccionId":1,"createdAt":"2026-12-15T20:54:28.860853045Z"}
-  ```
+```http
+HTTP/1.1 201 
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Tue, 15 Dec 2026 20:54:28 GMT
+
+{"id":10,"nombre":"Lucia Gomez","email":"lucia.gomez.1797368068@example.com","telefono":"099222333","direccionId":1,"createdAt":"2026-12-15T20:54:28.860853045Z"}
+```
 
 * **Caso B — `direccionId` inexistente (`400 Bad Request`):**
-  ```http
-  HTTP/1.1 400 
-  Content-Type: application/json
-  Transfer-Encoding: chunked
-  Date: Tue, 15 Dec 2026 20:54:28 GMT
-  Connection: close
 
-  {"message":"direccionId no existe: 999999","error":"Bad Request","status":400}
-  ```
+```http
+HTTP/1.1 400 
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Tue, 15 Dec 2026 20:54:28 GMT
+Connection: close
+
+{"message":"direccionId no existe: 999999","error":"Bad Request","status":400}
+```
 
 * **Caso C — Email duplicado (`409 Conflict`, manejo de `SQLState 23505` en `ApiExceptionHandler`):**
-  ```http
-  HTTP/1.1 409 
-  Content-Type: application/json
-  Transfer-Encoding: chunked
-  Date: Tue, 15 Dec 2026 20:16:33 GMT
 
-  {"message":"Ya existe un cliente con ese email","error":"Conflict","status":409}
-  ```
+```http
+HTTP/1.1 409 
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Tue, 15 Dec 2026 20:16:33 GMT
+
+{"message":"Ya existe un cliente con ese email","error":"Conflict","status":409}
+```
 
 * **Caso D — Email duplicado previo al rollout de `lab/clientes:v5` (`500 Internal Server Error` por `BasicErrorController`):**
-  ```http
-  HTTP/1.1 500 
-  Content-Type: application/json
-  Transfer-Encoding: chunked
-  Date: Tue, 15 Dec 2026 20:01:49 GMT
-  Connection: close
 
-  {"timestamp":"2026-12-15T20:01:49.988+00:00","status":500,"error":"Internal Server Error","path":"/api/clientes"}
-  ```
+```http
+HTTP/1.1 500 
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Tue, 15 Dec 2026 20:01:49 GMT
+Connection: close
 
-* **Nota sobre puertos Admin de Envoy (`9902` y `9901`):**
-  Al consultar `/stats/prometheus` sobre el puerto `15000` se obtuvo `curl rc=52` (*Empty reply from server*), ya que en este laboratorio los puertos de administración configurados para Envoy son **`9902`** en `clientes` y **`9901`** en `direcciones` (ver tabla en la sección 5).
+{"timestamp":"2026-12-15T20:01:49.988+00:00","status":500,"error":"Internal Server Error","path":"/api/clientes"}
+```
 
-## 7. Script de Automatización de Pruebas E2E (`run_lab_e2e.py`)
+## 7. Script de Verificación E2E y Métricas de Envoy (`run_lab_envoy_metrics.py`)
 
-El siguiente script en Python ejecuta las pruebas funcionales (`201 Created`, `400 Bad Request` y `409 Conflict`), consulta las estadísticas Prometheus de ambos sidecars Envoy usando sus puertos de administración reales (`9902` en `clientes` y `9901` en `direcciones`) y guarda el reporte completo en `/tmp/lab_e2e_report.log`:
+El siguiente script en Python ejecuta tráfico real (`201 Created`, `400 Bad Request` y `409 Conflict`), detecta dinámicamente los puertos de administración de los sidecars Envoy (`9902` en `clientes` y `9901` en `direcciones`), extrae las métricas de Prometheus (`/stats/prometheus`) y la salud de los *clusters* (`/clusters`), y guarda el reporte en `/tmp/lab_envoy_metrics.log`:
 
 ```python
 import json
@@ -307,39 +308,39 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-LOG_PATH = Path("/tmp/lab_e2e_report.log")
+LOG_PATH = Path("/tmp/lab_envoy_metrics.log")
 NAMESPACE = "lab"
 BASE_URL = "http://localhost:8081"
 
 
 def run_cmd(args: list[str], timeout: int = 20) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def detect_envoy_admin_port(pod_name: str, default_port: int) -> int:
+    rc, out, _ = run_cmd([
+        "kubectl", "-n", NAMESPACE, "get", "pod", pod_name,
+        "-o", "jsonpath={.spec.containers[?(@.name=='envoy')].ports[*].containerPort}"
+    ])
+    if rc == 0 and out.strip():
+        ports = [int(p) for p in out.strip().split() if p.isdigit()]
+        for candidate in (default_port, 9902, 9901, 9900, 15000):
+            if candidate in ports:
+                return candidate
+    return default_port
+
+
 def http_post_json(url: str, payload: dict) -> str:
-    body = json.dumps(payload)
     rc, out, err = run_cmd([
-        "curl",
-        "-i",
-        "-s",
-        "-X",
-        "POST",
-        url,
-        "-H",
-        "Content-Type: application/json",
-        "-d",
-        body,
+        "curl", "-i", "-s", "-X", "POST", url,
+        "-H", "Content-Type: application/json",
+        "-d", json.dumps(payload),
     ])
     return out if rc == 0 else f"CURL_ERROR (rc={rc}): {err}\n{out}"
 
 
-def collect_envoy_stats(pod_name: str, local_port: int, admin_port: int) -> str:
+def collect_envoy_metrics(pod_name: str, local_port: int, admin_port: int) -> str:
     pf = subprocess.Popen(
         ["kubectl", "-n", NAMESPACE, "port-forward", pod_name, f"{local_port}:{admin_port}"],
         stdout=subprocess.PIPE,
@@ -348,24 +349,42 @@ def collect_envoy_stats(pod_name: str, local_port: int, admin_port: int) -> str:
     )
     try:
         time.sleep(1.5)
-        rc, out, err = run_cmd(["curl", "-s", f"http://localhost:{local_port}/stats/prometheus"], timeout=10)
-        if rc != 0:
-            return f"STATS_ERROR (rc={rc}): {err}\n{out}"
-        lines = [
-            line
-            for line in out.splitlines()
-            if any(
-                k in line
-                for k in (
-                    "envoy_cluster_upstream_rq_total",
-                    "envoy_cluster_upstream_rq_xx",
-                    "envoy_cluster_upstream_rq_pending_active",
-                    "envoy_http_downstream_rq_total",
-                    "envoy_http_downstream_rq_xx",
-                )
-            )
+        rc, stats_out, err = run_cmd(
+            ["curl", "-s", f"http://localhost:{local_port}/stats/prometheus"],
+            timeout=10,
+        )
+        if rc != 0 or not stats_out.strip():
+            return f"STATS_ERROR (port={admin_port}, rc={rc}): {err}\n{stats_out}"
+
+        keywords = (
+            "envoy_cluster_upstream_rq_total",
+            "envoy_cluster_upstream_rq_xx",
+            "envoy_cluster_upstream_rq_pending_active",
+            "envoy_cluster_circuit_breakers",
+            "envoy_http_downstream_rq_total",
+            "envoy_http_downstream_rq_xx",
+        )
+        filtered = [
+            line for line in stats_out.splitlines()
+            if not line.startswith("#") and any(k in line for k in keywords)
         ]
-        return "\n".join(lines[:35]) if lines else "(Sin líneas coincidentes en /stats/prometheus)"
+
+        _, clusters_out, _ = run_cmd(
+            ["curl", "-s", f"http://localhost:{local_port}/clusters"],
+            timeout=10,
+        )
+        cluster_health = [
+            line for line in clusters_out.splitlines()
+            if any(tag in line for tag in ("::health_flags::", "::rq_total::", "::rq_error::", "::cx_active::"))
+        ]
+
+        block = [f"[Admin port detectado: {admin_port}]"]
+        block.append("--- Prometheus metrics ---")
+        block.extend(filtered[:40] if filtered else ["(Sin métricas coincidentes)"])
+        if cluster_health:
+            block.append("\n--- Upstream clusters health & counters ---")
+            block.extend(cluster_health[:30])
+        return "\n".join(block)
     finally:
         pf.terminate()
         try:
@@ -375,11 +394,9 @@ def collect_envoy_stats(pod_name: str, local_port: int, admin_port: int) -> str:
 
 
 def main() -> None:
-    sections: list[str] = []
-    sections.append(f"=== CLOUD-NATIVE-LAB E2E REPORT ({datetime.now(timezone.utc).isoformat()}) ===\n")
-
-    rc, pods_out, pods_err = run_cmd(["kubectl", "-n", NAMESPACE, "get", "pods", "-o", "wide"])
-    sections.append("--- 1. PODS EN NAMESPACE lab ---\n" + (pods_out or pods_err))
+    sections: list[str] = [
+        f"=== CLOUD-NATIVE-LAB ENVOY & E2E METRICS ({datetime.now(timezone.utc).isoformat()}) ==="
+    ]
 
     _, pod_cli, _ = run_cmd([
         "kubectl", "-n", NAMESPACE, "get", "pod", "-l", "app=clientes",
@@ -393,57 +410,154 @@ def main() -> None:
     pod_dir = pod_dir.strip()
 
     ts = int(time.time())
-    duplicate_email = f"lucia.gomez.{ts}@example.com"
-
-    res_201 = http_post_json(
-        f"{BASE_URL}/api/clientes",
-        {
-            "nombre": "Lucia Gomez",
-            "email": duplicate_email,
-            "telefono": "099222333",
-            "direccionId": 1,
-        },
-    )
-    sections.append("--- 2. POST /api/clientes (ESPERADO 201 CREATED) ---\n" + res_201)
-
-    res_409 = http_post_json(
-        f"{BASE_URL}/api/clientes",
-        {
-            "nombre": "Lucia Gomez",
-            "email": duplicate_email,
-            "telefono": "099222333",
-            "direccionId": 1,
-        },
-    )
-    sections.append("--- 3. POST /api/clientes (ESPERADO 409 CONFLICT) ---\n" + res_409)
-
-    res_400 = http_post_json(
-        f"{BASE_URL}/api/clientes",
-        {
-            "nombre": "Carlos Ruiz",
-            "email": f"carlos.ruiz.{ts}@example.com",
-            "telefono": "099444555",
-            "direccionId": 999999,
-        },
-    )
-    sections.append("--- 4. POST /api/clientes (ESPERADO 400 BAD REQUEST) ---\n" + res_400)
+    sections.append("--- 1. TRAFFIC GENERATION (201, 400, 409) ---")
+    sections.append(http_post_json(f"{BASE_URL}/api/clientes", {
+        "nombre": "Lucia Gomez",
+        "email": f"lucia.metrics.{ts}@example.com",
+        "telefono": "099222333",
+        "direccionId": 1,
+    }))
+    sections.append(http_post_json(f"{BASE_URL}/api/clientes", {
+        "nombre": "Carlos Ruiz",
+        "email": f"carlos.metrics.{ts}@example.com",
+        "telefono": "099444555",
+        "direccionId": 999999,
+    }))
+    sections.append(http_post_json(f"{BASE_URL}/api/clientes", {
+        "nombre": "Ana Perez",
+        "email": "ana.perez@example.com",
+        "telefono": "099123456",
+        "direccionId": 1,
+    }))
 
     if pod_cli:
-        stats_cli = collect_envoy_stats(pod_cli, 15101, 9902)
-        sections.append(f"--- 5. ENVOY STATS: clientes ({pod_cli}, admin :9902) ---\n" + stats_cli)
+        port_cli = detect_envoy_admin_port(pod_cli, 9902)
+        sections.append(
+            f"--- 2. ENVOY METRICS: clientes ({pod_cli}) ---\n"
+            + collect_envoy_metrics(pod_cli, 19902, port_cli)
+        )
 
     if pod_dir:
-        stats_dir = collect_envoy_stats(pod_dir, 15102, 9901)
-        sections.append(f"--- 6. ENVOY STATS: direcciones ({pod_dir}, admin :9901) ---\n" + stats_dir)
+        port_dir = detect_envoy_admin_port(pod_dir, 9901)
+        sections.append(
+            f"--- 3. ENVOY METRICS: direcciones ({pod_dir}) ---\n"
+            + collect_envoy_metrics(pod_dir, 19901, port_dir)
+        )
 
     report = "\n\n".join(sections) + "\n"
     LOG_PATH.write_text(report, encoding="utf-8")
     print(report)
-    print(f"Reporte guardado en: {LOG_PATH}")
+    print(f"Log guardado en: {LOG_PATH}")
 
 
 if __name__ == "__main__":
     main()
+```
+
+### 7.1 Salida real capturada en `/tmp/lab_envoy_metrics.log`
+
+El siguiente log demuestra el funcionamiento extremo a extremo:
+* En `clientes` (`admin :9902`), el listener `outbound_direcciones` y el cluster `direcciones_service` (`10.96.104.89:15006`) registran **8 requests totales** (`5` respuestas `2xx`, `3` respuestas `4xx`, `0` errores `5xx` y todos los *circuit breakers* cerrados en `0`).
+* En `direcciones` (`admin :9901`), el listener `inbound_direcciones` y el cluster local `direcciones_app` (`127.0.0.1:8080`) registran **21 requests totales** (`16` respuestas `2xx`, `5` respuestas `4xx`, `0` errores `5xx` y estado `healthy`).
+
+```text
+=== CLOUD-NATIVE-LAB ENVOY & E2E METRICS (2026-12-15T20:59:59.573407+00:00) ===
+
+--- 1. TRAFFIC GENERATION (201, 400, 409) ---
+
+HTTP/1.1 201 
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Tue, 15 Dec 2026 20:59:59 GMT
+
+{"id":11,"nombre":"Lucia Gomez","email":"lucia.metrics.1797368399@example.com","telefono":"099222333","direccionId":1,"createdAt":"2026-12-15T20:59:59.687595171Z"}
+
+HTTP/1.1 400 
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Tue, 15 Dec 2026 20:59:59 GMT
+Connection: close
+
+{"message":"direccionId no existe: 999999","error":"Bad Request","status":400}
+
+HTTP/1.1 409 
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Tue, 15 Dec 2026 20:59:59 GMT
+
+{"message":"Ya existe un cliente con ese email","error":"Conflict","status":409}
+
+--- 2. ENVOY METRICS: clientes (clientes-646f48bc79-tlr2t) ---
+[Admin port detectado: 9902]
+--- Prometheus metrics ---
+envoy_cluster_upstream_rq_total{envoy_cluster_name="direcciones_service"} 8
+envoy_cluster_upstream_rq_xx{envoy_response_code_class="2",envoy_cluster_name="direcciones_service"} 5
+envoy_cluster_upstream_rq_xx{envoy_response_code_class="4",envoy_cluster_name="direcciones_service"} 3
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="admin"} 1
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="outbound_direcciones"} 8
+envoy_http_downstream_rq_xx{envoy_response_code_class="1",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="3",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="4",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="1",envoy_http_conn_manager_prefix="outbound_direcciones"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="outbound_direcciones"} 5
+envoy_http_downstream_rq_xx{envoy_response_code_class="3",envoy_http_conn_manager_prefix="outbound_direcciones"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="4",envoy_http_conn_manager_prefix="outbound_direcciones"} 3
+envoy_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="outbound_direcciones"} 0
+envoy_cluster_circuit_breakers_default_cx_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_default_cx_pool_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_default_rq_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_default_rq_pending_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_default_rq_retry_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_high_cx_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_high_cx_pool_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_high_rq_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_high_rq_pending_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_circuit_breakers_high_rq_retry_open{envoy_cluster_name="direcciones_service"} 0
+envoy_cluster_upstream_rq_pending_active{envoy_cluster_name="direcciones_service"} 0
+
+--- Upstream clusters health & counters ---
+direcciones_service::10.96.104.89:15006::cx_active::4
+direcciones_service::10.96.104.89:15006::rq_error::0
+direcciones_service::10.96.104.89:15006::rq_total::8
+direcciones_service::10.96.104.89:15006::health_flags::healthy
+
+--- 3. ENVOY METRICS: direcciones (direcciones-b6d6c9477-mpw8m) ---
+[Admin port detectado: 9901]
+--- Prometheus metrics ---
+envoy_cluster_upstream_rq_total{envoy_cluster_name="direcciones_app"} 21
+envoy_cluster_upstream_rq_xx{envoy_response_code_class="2",envoy_cluster_name="direcciones_app"} 16
+envoy_cluster_upstream_rq_xx{envoy_response_code_class="4",envoy_cluster_name="direcciones_app"} 5
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="admin"} 2
+envoy_http_downstream_rq_total{envoy_http_conn_manager_prefix="inbound_direcciones"} 21
+envoy_http_downstream_rq_xx{envoy_response_code_class="1",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="admin"} 1
+envoy_http_downstream_rq_xx{envoy_response_code_class="3",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="4",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="admin"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="1",envoy_http_conn_manager_prefix="inbound_direcciones"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="2",envoy_http_conn_manager_prefix="inbound_direcciones"} 16
+envoy_http_downstream_rq_xx{envoy_response_code_class="3",envoy_http_conn_manager_prefix="inbound_direcciones"} 0
+envoy_http_downstream_rq_xx{envoy_response_code_class="4",envoy_http_conn_manager_prefix="inbound_direcciones"} 5
+envoy_http_downstream_rq_xx{envoy_response_code_class="5",envoy_http_conn_manager_prefix="inbound_direcciones"} 0
+envoy_cluster_circuit_breakers_default_cx_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_default_cx_pool_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_default_rq_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_default_rq_pending_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_default_rq_retry_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_high_cx_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_high_cx_pool_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_high_rq_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_high_rq_pending_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_circuit_breakers_high_rq_retry_open{envoy_cluster_name="direcciones_app"} 0
+envoy_cluster_upstream_rq_pending_active{envoy_cluster_name="direcciones_app"} 0
+
+--- Upstream clusters health & counters ---
+direcciones_app::127.0.0.1:8080::cx_active::1
+direcciones_app::127.0.0.1:8080::rq_error::0
+direcciones_app::127.0.0.1:8080::rq_total::21
+direcciones_app::127.0.0.1:8080::health_flags::healthy
 ```
 
 ## 8. Guía Rápida de Operación y Despliegue
@@ -462,11 +576,10 @@ kubectl -n lab set image deploy/clientes app=lab/clientes:v5
 kubectl -n lab rollout status deploy/clientes
 ```
 
-### Guardar Documentación y Limpiar Archivo Anterior en Git
+### Guardar Documentación en Git
 
 ```bash
-rm -f gu_a_de_estudio_y_arquitectura_cloud_native_lab.md
 git add ARQUITECTURA_Y_GUIA_ESTUDIO.md
-git commit -m "docs: add real e2e responses and python verification script to ARQUITECTURA_Y_GUIA_ESTUDIO.md"
+git commit -m "docs: include envoy metrics python script and real prometheus log in ARQUITECTURA_Y_GUIA_ESTUDIO.md"
 git status
 ```
