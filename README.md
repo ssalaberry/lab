@@ -1,86 +1,132 @@
-# Laboratorio cloud-native local
+Cloud-Native Lab: Microservicios Java 21 + Envoy Sidecars en Kubernetes
 
-Práctica local en Docker Desktop con Kubernetes: PostgreSQL 16, dos microservicios Spring Boot (Java 21) y Envoy como gateway de borde y sidecar.
+Laboratorio práctico de arquitectura Cloud-Native implementado con Java 21, Spring Boot 3.4, PostgreSQL y Envoy Proxy desplegados sobre Kubernetes (namespace: lab), aplicando el patrón Sidecar para desacoplar resiliencia, enrutamiento y observabilidad de red del código de negocio.
 
-Namespace: `lab`. Imágenes: `lab/clientes:local` y `lab/direcciones:local` (`imagePullPolicy: Never`).
+Para el análisis profundo de arquitectura, diagramas de secuencia/ER, explicación del código fuente, bitácora de troubleshooting y métricas reales de Prometheus, consultar ARQUITECTURA_Y_GUIA_ESTUDIO.md.
 
-## Stack
+Arquitectura General
 
-- Java 21, Maven multi-módulo, Spring Boot 3.4.13
-- `postgres:16-alpine`, base `lab`, esquemas `clientes` y `direcciones`
-- Envoy `envoyproxy/envoy:v1.32.2` (el tag se confirma al desplegarlo)
+flowchart LR
+Client(["Cliente HTTP / curl<br/>(:8081 port-forward)"]) --> AppCli["clientes (app :8081)<br/>Spring Boot 3.4 / Java 21"]
+AppCli -->|"GET /api/direcciones/{id}<br/>127.0.0.1:15001"| EnvoyCli["Envoy Outbound<br/>(clientes admin :9902)"]
+EnvoyCli -->|"TCP :15006<br/>direcciones.lab.svc.cluster.local"| EnvoyDir["Envoy Inbound<br/>(direcciones admin :9901)"]
+EnvoyDir -->|"127.0.0.1:8080"| AppDir["direcciones (app :8080)<br/>Spring Boot 3.4 / Java 21"]
+AppCli -->|"JDBC (schema: clientes)"| PG[("PostgreSQL :5432<br/>DB: lab")]
+AppDir -->|"JDBC (schema: direcciones)"| PG
 
-`clientes` consulta direcciones por `http://127.0.0.1:15001` (outbound del sidecar). Ese Envoy reenvía al Service `direcciones` en el puerto `15006`, y el sidecar de direcciones entrega en `127.0.0.1:8080`. La referencia `direccion_id` es lógica: no hay foreign key entre esquemas.
 
-La contraseña de Postgres del laboratorio es `lab` / `lab`. Sirve solo para esta práctica.
+Componentes principales
 
-## Puertos
+clientes (:8081 + Envoy Outbound :15001, Admin :9902): Gestión CRUD de clientes. Valida la existencia de direccionId de forma desacoplada a través de su sidecar Envoy local y traduce violaciones de unicidad en PostgreSQL (SQLState 23505) a 409 Conflict mediante ApiExceptionHandler.
 
-- Java: `8080` (`/api/...` y `/actuator/health`)
-- Envoy inbound (sidecar): `15006`
-- Envoy outbound (sidecar de clientes): `15001`
-- Envoy admin: `9901` (`/stats`, `/clusters`, `/config_dump`, `/ready`), solo por `port-forward`
-- Envoy edge: `8080`
-- PostgreSQL: `5432`
+direcciones (:8080 + Envoy Inbound :15006, Admin :9901): Gestión CRUD de direcciones. Recibe todo el tráfico entrante a través de su proxy Envoy en :15006 con access logs y métricas Prometheus habilitadas.
 
-## Estructura prevista
+postgres (:5432): Base de datos lab con aislamiento lógico por esquemas (clientes y direcciones) y sin claves foráneas entre dominios.
 
-```text
+Estructura del Repositorio
+
 cloud-native-lab/
-  pom.xml
-  db/init.sql
-  envoy/
-    edge.yaml
-    sidecar-clientes.yaml
-    sidecar-direcciones.yaml
-  clientes/
-  direcciones/
-  k8s/
-```
+├── pom.xml                          # POM padre multi-módulo (Java 21, Spring Boot 3.4.13)
+├── clientes/                        # Microservicio de clientes (app :8081)
+├── direcciones/                     # Microservicio de direcciones (app :8080)
+├── envoy/
+│   ├── sidecar-clientes.yaml        # Envoy outbound (:15001 -> direcciones:15006, admin :9902)
+│   └── sidecar-direcciones.yaml     # Envoy inbound (:15006 -> :8080, admin :9901)
+├── k8s/                             # Manifiestos Kubernetes + Kustomize (namespace: lab)
+├── ARQUITECTURA_Y_GUIA_ESTUDIO.md   # Guía técnica detallada, diagramas y métricas reales
+└── README.md                        # Resumen ejecutivo y guía rápida de ejecución
 
-La Fase 0 deja solo el esqueleto Maven. El resto aparece en las fases siguientes.
 
-## Runbook
+Despliegue y Operación Rápida
 
-### Antes de la Fase 1
+1. Construir e importar imágenes en Kubernetes local (containerd)
 
-1. Docker Desktop: Settings, Kubernetes, Enable Kubernetes. Esperar el nodo Ready.
-2. `kubectl config use-context docker-desktop`
-3. `kubectl get nodes`
+# Construir imágenes versionadas
+docker build -f direcciones/Dockerfile -t lab/direcciones:v1 .
+docker build -f clientes/Dockerfile -t lab/clientes:v5 .
 
-### Fase 1 — PostgreSQL
+# Importar al namespace k8s.io de containerd (ej. desktop-control-plane)
+docker save lab/direcciones:v1 | docker exec -i desktop-control-plane ctr -n k8s.io images import -
+docker save lab/clientes:v5 | docker exec -i desktop-control-plane ctr -n k8s.io images import -
 
-1. `kubectl apply -k k8s`
-2. `kubectl -n lab rollout status deploy/postgres`
-3. `kubectl -n lab exec deploy/postgres -- psql -U lab -d lab -c '\dt clientes.*' -c '\dt direcciones.*'`
 
-El init corre solo con el datadir vacío. Para regenerar el esquema hay que borrar el PVC.
+2. Aplicar manifiestos y verificar estado de los Pods
 
-### Fase 2 — Direcciones y sidecar
+kubectl apply -k k8s/
+kubectl -n lab get pods -o wide
 
-1. `docker build -f direcciones/Dockerfile -t lab/direcciones:local .`
-2. `kubectl apply -k k8s`
-3. `kubectl -n lab rollout status deploy/direcciones`
-4. `kubectl -n lab port-forward svc/direcciones 15006:15006`
-5. `curl` de alta y lectura contra `localhost:15006/api/direcciones`
-6. `kubectl -n lab port-forward deploy/direcciones 9901:9901` y `curl localhost:9901/stats`
-7. `kubectl -n lab logs deploy/direcciones -c envoy`
 
-### Fase 3 — Clientes y sidecar outbound
+Todos los pods de microservicios deben levantar con 2/2 Running (contenedor app + sidecar envoy).
 
-1. `docker build -f clientes/Dockerfile -t lab/clientes:local .`
-2. `kubectl apply -k k8s` y esperar `deploy/clientes`
-3. `kubectl -n lab port-forward svc/clientes 15006:15006`
-4. Crear una dirección, crear un cliente con ese `direccion_id` y comprobar que `GET /api/clientes/{id}` trae la dirección embebida.
+Pruebas End-to-End (POST /api/clientes)
 
-### Fase 4 — Gateway de borde
+1. Exponer el servicio clientes localmente
 
-1. `kubectl apply -k k8s` con el Deployment y el Service `envoy-edge`
-2. `kubectl -n lab port-forward svc/envoy-edge 8080:8080`
-3. Repetir el flujo de la Fase 3 entrando solo por `localhost:8080`
+kubectl -n lab port-forward svc/clientes 8081:8081
 
-### Fase 5 — Resiliencia
 
-1. Por el edge: crear dirección, crear cliente, leer ambos y borrar.
-2. `kubectl -n lab scale deploy/direcciones --replicas=0` y repetir el `GET` del cliente. Revisar retries en el access log y `upstream_rq_retry` en `/stats` del sidecar de clientes.
-3. `kubectl -n lab scale deploy/direcciones --replicas=1` y confirmar que el `GET` vuelve a responder.
+2. Casos de prueba principales
+
+Escenario
+
+Payload / Condición
+
+Respuesta HTTP esperada
+
+Alta válida
+
+Email nuevo + direccionId existente (validado vía Envoy)
+
+201 Created
+
+Dirección inexistente
+
+direccionId no encontrado en direcciones (999999)
+
+400 Bad Request
+
+Email duplicado
+
+Email ya registrado en clientes.cliente (SQLState 23505)
+
+409 Conflict
+
+Upstream caído / timeout
+
+direcciones inaccesible o fuera de presupuesto de tiempo
+
+503 Service Unavailable
+
+# 201 Created
+curl -i -s -X POST http://localhost:8081/api/clientes \
+-H "Content-Type: application/json" \
+-d '{"nombre":"Lucia Gomez","email":"lucia.gomez@example.com","telefono":"099222333","direccionId":1}'
+
+# 400 Bad Request (direccionId inexistente)
+curl -i -s -X POST http://localhost:8081/api/clientes \
+-H "Content-Type: application/json" \
+-d '{"nombre":"Carlos Ruiz","email":"carlos.ruiz@example.com","telefono":"099444555","direccionId":999999}'
+
+# 409 Conflict (email duplicado)
+curl -i -s -X POST http://localhost:8081/api/clientes \
+-H "Content-Type: application/json" \
+-d '{"nombre":"Lucia Gomez","email":"lucia.gomez@example.com","telefono":"099222333","direccionId":1}'
+
+
+Observabilidad y Métricas de Sidecars Envoy
+
+Cada pod expone su interfaz de administración Envoy en localhost dentro del pod:
+
+Sidecar clientes (Outbound): puerto admin 9902 (outbound_direcciones -> cluster direcciones_service)
+
+Sidecar direcciones (Inbound): puerto admin 9901 (inbound_direcciones -> cluster direcciones_app)
+
+# Inspeccionar métricas Prometheus del sidecar de clientes
+POD_CLI=$(kubectl -n lab get pod -l app=clientes -o jsonpath='{.items[0].metadata.name}')
+kubectl -n lab port-forward "$POD_CLI" 19902:9902
+curl -s http://localhost:19902/stats/prometheus | grep -E "envoy_cluster_upstream_rq|envoy_cluster_circuit_breakers"
+
+
+Documentación Complementaria
+
+ARQUITECTURA_Y_GUIA_ESTUDIO.md: Contiene los diagramas de secuencia y modelo de datos, análisis de ClientesApplication, ClienteController y ApiExceptionHandler, diagnóstico de caché en containerd, script automatizado en Python (run_lab_envoy_metrics.py) y capturas reales de logs y métricas Prometheus.
