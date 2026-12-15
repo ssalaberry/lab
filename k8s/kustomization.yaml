@@ -11,6 +11,8 @@ resources:
   - postgres/service.yaml
   - direcciones/deployment.yaml
   - direcciones/service.yaml
+  - clientes/deployment.yaml
+  - clientes/service.yaml
 
 configMapGenerator:
   - name: postgres-init
@@ -19,6 +21,9 @@ configMapGenerator:
   - name: envoy-sidecar-direcciones
     files:
       - envoy.yaml=direcciones/sidecar-direcciones.yaml
+  - name: envoy-sidecar-clientes
+    files:
+      - envoy.yaml=clientes/sidecar-clientes.yaml
 
 generatorOptions:
   disableNameSuffixHash: true
