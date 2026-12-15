@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: direcciones
+  labels:
+    app: direcciones
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: direcciones
+  template:
+    metadata:
+      labels:
+        app: direcciones
+    spec:
+      containers:
+        - name: app
+          image: lab/direcciones:local
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/lab?currentSchema=direcciones
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_USER
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_PASSWORD
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+        - name: envoy
+          image: envoyproxy/envoy:v1.32.2
+          imagePullPolicy: IfNotPresent
+          command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+          ports:
+            - name: inbound
+              containerPort: 15006
+            - name: admin
+              containerPort: 9901
+          volumeMounts:
+            - name: envoy-config
+              mountPath: /etc/envoy
+              readOnly: true
+      volumes:
+        - name: envoy-config
+          configMap:
+            name: envoy-sidecar-direcciones

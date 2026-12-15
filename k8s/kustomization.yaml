@@ -9,11 +9,16 @@ resources:
   - postgres/pvc.yaml
   - postgres/deployment.yaml
   - postgres/service.yaml
+  - direcciones/deployment.yaml
+  - direcciones/service.yaml
 
 configMapGenerator:
   - name: postgres-init
     files:
       - init.sql=postgres/init.sql
+  - name: envoy-sidecar-direcciones
+    files:
+      - envoy.yaml=direcciones/sidecar-direcciones.yaml
 
 generatorOptions:
   disableNameSuffixHash: true

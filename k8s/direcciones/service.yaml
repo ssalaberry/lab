@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: direcciones
+  labels:
+    app: direcciones
+spec:
+  selector:
+    app: direcciones
+  ports:
+    - name: inbound
+      port: 15006
+      targetPort: 15006
+    - name: admin
+      port: 9901
+      targetPort: 9901
