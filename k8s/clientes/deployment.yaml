@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: app
-          image: lab/clientes:local
+          image: lab/clientes:v4
           imagePullPolicy: Never
           ports:
             - name: http
